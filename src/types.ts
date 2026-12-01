@@ -377,6 +377,7 @@ export interface ResolvedScene {
   /** Effective factor after optional view selection. */
   presentationScale?: number;
   selectedViewId?: string;
+  /** Explicit DSL frame dimensions; omitted dimensions are computed by renderers. */
   width?: number;
   height?: number;
   widthExplicit?: boolean;

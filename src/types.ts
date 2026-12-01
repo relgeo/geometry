@@ -379,6 +379,8 @@ export interface ResolvedScene {
   selectedViewId?: string;
   width?: number;
   height?: number;
+  widthExplicit?: boolean;
+  heightExplicit?: boolean;
   alignment?: SceneAlignment;
   presentationBbox?: BoundingBox;
   objects: Record<string, ResolvedObject>;

@@ -1,6 +1,6 @@
 {
   "name": "@relgeo/geometry",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Pure 2D analytical geometry mathematics library for RelGeo",
   "homepage": "https://relgeo.github.io/",
   "repository": {

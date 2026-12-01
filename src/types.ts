@@ -3,6 +3,16 @@ export type Point2D = { x: number; y: number };
 export type LengthUnit = "px" | "mm" | "cm" | "m" | "in";
 export type Orientation = "y-down" | "y-up";
 export type Origin = "top-left" | "bottom-left" | "center";
+export type SceneAlignment =
+  | "center"
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight"
+  | "topCenter"
+  | "bottomCenter"
+  | "centerLeft"
+  | "centerRight";
 
 export const TECHNICAL_ROLES = [
   "final",
@@ -360,6 +370,17 @@ export interface ResolvedScene {
   origin?: Origin;
   autoSize?: boolean;
   padding?: number;
+  /** Raw DSL value retained for semantic consumers. */
+  scale?: string | number;
+  /** Numeric presentation factor for whole-scene mode. */
+  scaleFactor?: number;
+  /** Effective factor after optional view selection. */
+  presentationScale?: number;
+  selectedViewId?: string;
+  width?: number;
+  height?: number;
+  alignment?: SceneAlignment;
+  presentationBbox?: BoundingBox;
   objects: Record<string, ResolvedObject>;
   parameters: Record<string, unknown>;
   values: Record<string, number>;

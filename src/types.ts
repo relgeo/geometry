@@ -372,6 +372,8 @@ export interface ResolvedScene {
   padding?: number;
   /** Raw DSL value retained for semantic consumers. */
   scale?: string | number;
+  /** True only when scene.scale was authored in the DSL. */
+  scaleExplicit?: boolean;
   /** Numeric presentation factor for whole-scene mode. */
   scaleFactor?: number;
   /** Effective factor after optional view selection. */
@@ -383,6 +385,8 @@ export interface ResolvedScene {
   widthExplicit?: boolean;
   heightExplicit?: boolean;
   alignment?: SceneAlignment;
+  /** True only when scene.alignment was authored in the DSL. */
+  alignmentExplicit?: boolean;
   presentationBbox?: BoundingBox;
   objects: Record<string, ResolvedObject>;
   parameters: Record<string, unknown>;

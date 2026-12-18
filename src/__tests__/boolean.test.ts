@@ -140,7 +140,7 @@ describe("normalizeClosedShape()", () => {
           { type: "line", x1: 18, y1: 22, x2: 18, y2: 18 },
         ],
       }],
-    } as any);
+    } as any, undefined, { curveTolerance: 0.01 });
 
     expect(result.outer.length).toBeGreaterThan(64);
     expect(result.holes).toHaveLength(1);
@@ -152,7 +152,7 @@ describe("normalizeClosedShape()", () => {
     const radius = 100;
     const circle = normalizeClosedShape({
       id: "large-circle", type: "circle", cx: 0, cy: 0, radius,
-    } as any);
+    } as any, undefined, { curveTolerance: 0.01 });
     const circleSagitta = radius * (1 - Math.cos(Math.PI / circle.outer.length));
     expect(circleSagitta).toBeLessThanOrEqual(0.01);
 
@@ -163,7 +163,7 @@ describe("normalizeClosedShape()", () => {
       cy: 0,
       radius: 10,
       transform: [{ type: "scale", factor: [4, 4], origin: { x: 0, y: 0 } }],
-    } as any);
+    } as any, undefined, { curveTolerance: 0.01 });
     const transformedSagitta = 40 * (1 - Math.cos(Math.PI / transformed.outer.length));
     expect(transformedSagitta).toBeLessThanOrEqual(0.01);
 
@@ -176,7 +176,7 @@ describe("normalizeClosedShape()", () => {
         { type: "line", x1: 100, y1: -100, x2: 0, y2: -100 },
         { type: "line", x1: 0, y1: -100, x2: 0, y2: 0 },
       ],
-    } as any);
+    } as any, undefined, { curveTolerance: 0.01 });
     expect(curved.outer.length).toBeGreaterThan(64);
     const distanceToSegment = (
       point: { x: number; y: number },

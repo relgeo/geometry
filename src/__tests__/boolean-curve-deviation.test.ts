@@ -66,3 +66,13 @@ describe("Boolean curve deviation", () => {
     }
   }
 });
+
+
+describe("legacy normalization callers", () => {
+  it("retains 64-point circle and ellipse sampling without an explicit tolerance", () => {
+    const circle = normalizeClosedShape({ id: "circle", type: "circle", cx: 0, cy: 0, radius: 10 });
+    const ellipse = normalizeClosedShape({ id: "ellipse", type: "ellipse", cx: 0, cy: 0, rx: 10, ry: 5 });
+    expect(circle.outer).toHaveLength(64);
+    expect(ellipse.outer).toHaveLength(64);
+  });
+});

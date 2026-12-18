@@ -1,4 +1,5 @@
 import type { ResolvedObject, PathResolvedSegment } from "../types";
+import { samplePathLikeObject } from "../utils";
 import type { PolyWithHoles, Polygon2D } from "./BooleanEngine";
 import { applyTransformPipeline } from "../transforms";
 import { GeometryError } from "../error";
@@ -481,6 +482,12 @@ export function normalizeClosedShape(
   }
   const transformScale = maximumTransformScale(obj.transform);
   const localCurveTolerance = curveTolerance / Math.max(transformScale, Number.MIN_VALUE);
+  // Existing callers without an explicit Boolean tolerance retain their
+  // historical sampling. Boolean callers supply the physical deviation bound.
+  const adaptive = options.curveTolerance !== undefined;
+  const sampleShape = (shape: unknown) => adaptive
+    ? sampleBooleanPathLikeObject(shape, localCurveTolerance)
+    : samplePathLikeObject(shape);
   if (obj.type === "rect") {
     assertFiniteNumber(obj.x, "rect.x");
     assertFiniteNumber(obj.y, "rect.y");
@@ -495,7 +502,7 @@ export function normalizeClosedShape(
       { x: obj.x + obj.width, y: obj.y + obj.height },
       { x: obj.x, y: obj.y + obj.height },
     ]);
-    const holes = getHoles(obj, "rect").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "rect hole"));
+    const holes = getHoles(obj, "rect").map((h: any) => cleanPoints(sampleShape(h), "rect hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
@@ -507,7 +514,7 @@ export function normalizeClosedShape(
       throw new GeometryError("circle radius must be positive", "INVALID_CLOSED_SHAPE");
     }
     const outer = [];
-    const segments = fullEllipseSteps(obj.radius, localCurveTolerance);
+    const segments = adaptive ? fullEllipseSteps(obj.radius, localCurveTolerance) : 64;
     if (segments > MAX_BOOLEAN_CURVE_POINTS) {
       throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
     }
@@ -518,7 +525,7 @@ export function normalizeClosedShape(
         y: obj.cy + obj.radius * unit.y,
       });
     }
-    const holes = getHoles(obj, "circle").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "circle hole"));
+    const holes = getHoles(obj, "circle").map((h: any) => cleanPoints(sampleShape(h), "circle hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
 
@@ -535,7 +542,7 @@ export function normalizeClosedShape(
     const cos = Math.cos(rotation);
     const sin = Math.sin(rotation);
     const outer = [];
-    const segments = fullEllipseSteps(Math.max(obj.rx, obj.ry), localCurveTolerance);
+    const segments = adaptive ? fullEllipseSteps(Math.max(obj.rx, obj.ry), localCurveTolerance) : 64;
     if (segments > MAX_BOOLEAN_CURVE_POINTS) {
       throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
     }
@@ -548,25 +555,25 @@ export function normalizeClosedShape(
         y: obj.cy + localX * sin + localY * cos,
       });
     }
-    const holes = getHoles(obj, "ellipse").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "ellipse hole"));
+    const holes = getHoles(obj, "ellipse").map((h: any) => cleanPoints(sampleShape(h), "ellipse hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "polygon") {
-    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "polygon outer ring");
-    const holes = getHoles(obj, "polygon").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "polygon hole"));
+    const outer = cleanPoints(sampleShape(obj), "polygon outer ring");
+    const holes = getHoles(obj, "polygon").map((h: any) => cleanPoints(sampleShape(h), "polygon hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "path") {
-    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "path outer ring");
-    const holes = getHoles(obj, "path").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "path hole"));
+    const outer = cleanPoints(sampleShape(obj), "path outer ring");
+    const holes = getHoles(obj, "path").map((h: any) => cleanPoints(sampleShape(h), "path hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "boolean") {
-    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "boolean outer ring");
-    const holes = getHoles(obj, "boolean").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "boolean hole"));
+    const outer = cleanPoints(sampleShape(obj), "boolean outer ring");
+    const holes = getHoles(obj, "boolean").map((h: any) => cleanPoints(sampleShape(h), "boolean hole"));
     return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
 
@@ -580,7 +587,7 @@ export function normalizeClosedShape(
     }
     const cloneScale = maximumTransformScale(obj.transform);
     const targetNormalized = normalizeClosedShape(target, allObjects, {
-      curveTolerance: curveTolerance / cloneScale,
+      curveTolerance: adaptive ? curveTolerance / cloneScale : undefined,
     });
     const transform = obj.transform;
     if (transform && transform.length > 0) {

@@ -1,14 +1,193 @@
 import type { ResolvedObject, PathResolvedSegment } from "../types";
 import type { PolyWithHoles, Polygon2D } from "./BooleanEngine";
-import { samplePathLikeObject } from "../utils";
 import { applyTransformPipeline } from "../transforms";
 import { GeometryError } from "../error";
-import { GEOMETRY_TOLERANCES } from "../tolerance";
+import { booleanTopologyDistanceLimit, GEOMETRY_TOLERANCES } from "../tolerance";
+
+export const BOOLEAN_MAX_CURVE_DEVIATION_MM = 0.01;
+export const BOOLEAN_TOPOLOGY_TOLERANCE = 1e-7;
+// Ordering keys absorb clipping roundoff without changing output coordinates.
+const BOOLEAN_ORDER_PRECISION = 1e6;
+
+export function compareBooleanPoints(a: Point, b: Point): number {
+  const key = (value: number) => Math.floor(value * BOOLEAN_ORDER_PRECISION + 0.5);
+  return key(a.x) - key(b.x) || key(a.y) - key(b.y);
+}
+
+export function compareBooleanRings(a: Polygon2D, b: Polygon2D): number {
+  for (let index = 0; index < Math.min(a.length, b.length); index++) {
+    const order = compareBooleanPoints(a[index], b[index]);
+    if (order !== 0) return order;
+  }
+  return a.length - b.length;
+}
+const MAX_BOOLEAN_CURVE_POINTS = 1_000_000;
 
 function assertFinitePoint(point: { x: number; y: number }, label: string): void {
   if (!point || typeof point !== "object" || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
     throw new GeometryError(`${label} contains a non-finite point`, "INVALID_CLOSED_SHAPE");
   }
+}
+
+type Point = { x: number; y: number };
+type CurveSegment = PathResolvedSegment;
+
+function pointDistance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function pointToSegmentDistance(point: Point, start: Point, end: Point): number {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) return pointDistance(point, start);
+  const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
+  return pointDistance(point, { x: start.x + t * dx, y: start.y + t * dy });
+}
+
+function distanceToChord(point: Point, start: Point, end: Point): number {
+  return pointToSegmentDistance(point, start, end);
+}
+
+function controlPolygonLength(points: Point[]): number {
+  let length = 0;
+  for (let index = 1; index < points.length; index++) length += pointDistance(points[index - 1], points[index]);
+  return length;
+}
+
+function splitBezier(points: Point[]): [Point[], Point[]] {
+  const levels: Point[][] = [points];
+  while (levels[levels.length - 1].length > 1) {
+    const previous = levels[levels.length - 1];
+    levels.push(previous.slice(1).map((point, index) => ({
+      x: (previous[index].x + point.x) / 2,
+      y: (previous[index].y + point.y) / 2,
+    })));
+  }
+  return [
+    levels.map((level) => level[0]),
+    levels.map((level) => level[level.length - 1]).reverse(),
+  ];
+}
+
+function flattenBezier(points: Point[], tolerance: number): Point[] {
+  const result: Point[] = [points[0]];
+  const visit = (control: Point[], depth: number): void => {
+    const start = control[0];
+    const end = control[control.length - 1];
+    const maxControlDistance = Math.max(...control.slice(1, -1).map((point) => distanceToChord(point, start, end)), 0);
+    const excessLength = Math.max(0, controlPolygonLength(control) - pointDistance(start, end));
+    // The distance and control-polygon excess bounds together prevent a flat
+    // control polygon that doubles back along its chord from being accepted.
+    if (maxControlDistance + excessLength <= tolerance) {
+      result.push(end);
+      if (result.length > MAX_BOOLEAN_CURVE_POINTS) {
+        throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
+      }
+      return;
+    }
+    if (depth >= 24) {
+      throw new GeometryError("curve approximation cannot meet the Boolean deviation bound", "INVALID_CLOSED_SHAPE");
+    }
+    const [left, right] = splitBezier(control);
+    visit(left, depth + 1);
+    visit(right, depth + 1);
+  };
+  visit(points, 0);
+  return result;
+}
+
+function adaptiveCircleSteps(radius: number, sweepRadians: number, tolerance: number): number {
+  if (radius <= 0 || !Number.isFinite(radius)) return 1;
+  const ratio = Math.min(2, Math.max(0, tolerance / radius));
+  const maxAngle = 2 * Math.acos(Math.max(-1, Math.min(1, 1 - ratio)));
+  if (maxAngle <= 0 || !Number.isFinite(maxAngle)) return MAX_BOOLEAN_CURVE_POINTS;
+  return Math.max(1, Math.ceil(Math.abs(sweepRadians) / maxAngle));
+}
+
+function fullEllipseSteps(radius: number, tolerance: number): number {
+  // Include the four extrema so a contour tangent to an axis-aligned boundary
+  // retains its contact when it is converted to a polygon.
+  return 4 * Math.ceil(Math.max(4, adaptiveCircleSteps(radius, 2 * Math.PI, tolerance)) / 4);
+}
+
+function ellipseUnitPoint(index: number, steps: number): Point {
+  const quarter = steps / 4;
+  if (index % quarter === 0) {
+    return [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 0, y: -1 }][index / quarter];
+  }
+  const angle = (index * 2 * Math.PI) / steps;
+  return { x: Math.cos(angle), y: Math.sin(angle) };
+}
+
+function sampleBooleanSegment(segment: CurveSegment, tolerance: number): Point[] {
+  if (segment.type === "line") return [{ x: segment.x1, y: segment.y1 }, { x: segment.x2, y: segment.y2 }];
+  if (segment.type === "quadratic") {
+    return flattenBezier([
+      { x: segment.x1, y: segment.y1 },
+      { x: segment.cpx, y: segment.cpy },
+      { x: segment.x2, y: segment.y2 },
+    ], tolerance);
+  }
+  if (segment.type === "cubic") {
+    return flattenBezier([
+      { x: segment.x1, y: segment.y1 },
+      { x: segment.cp1x, y: segment.cp1y },
+      { x: segment.cp2x, y: segment.cp2y },
+      { x: segment.x2, y: segment.y2 },
+    ], tolerance);
+  }
+
+  const startAngle = Math.atan2(segment.y1 - segment.cy, segment.x1 - segment.cx);
+  let endAngle = Math.atan2(segment.y2 - segment.cy, segment.x2 - segment.cx);
+  if (segment.sweep === 1 && endAngle < startAngle) endAngle += Math.PI * 2;
+  if (segment.sweep === 0 && endAngle > startAngle) endAngle -= Math.PI * 2;
+  const delta = endAngle - startAngle;
+  const steps = adaptiveCircleSteps(segment.radius, delta, tolerance);
+  if (steps > MAX_BOOLEAN_CURVE_POINTS) {
+    throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
+  }
+  return Array.from({ length: steps + 1 }, (_, index) => {
+    const angle = startAngle + delta * index / steps;
+    return { x: segment.cx + segment.radius * Math.cos(angle), y: segment.cy + segment.radius * Math.sin(angle) };
+  });
+}
+
+export function sampleBooleanSegments(segments: CurveSegment[], tolerance: number): Point[] {
+  const points: Point[] = [];
+  for (const [index, segment] of segments.entries()) {
+    const sampled = sampleBooleanSegment(segment, tolerance);
+    points.push(...(index === 0 ? sampled : sampled.slice(1)));
+    if (points.length > MAX_BOOLEAN_CURVE_POINTS) {
+      throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
+    }
+  }
+  return points;
+}
+
+function sampleBooleanPathLikeObject(obj: any, tolerance: number): Point[] {
+  if (Array.isArray(obj.segments) && obj.segments.length > 0) {
+    return sampleBooleanSegments(obj.segments, tolerance);
+  }
+  return (obj.points ?? []).map((point: Point) => ({ x: point.x, y: point.y }));
+}
+
+function maximumTransformScale(transform: ResolvedObject["transform"]): number {
+  if (!transform?.length) return 1;
+  return transform.reduce((scale, operation) =>
+    operation.type === "scale" ? scale * Math.max(Math.abs(operation.factor[0]), Math.abs(operation.factor[1])) : scale, 1);
+}
+
+function applyResolvedTransform(
+  shape: PolyWithHoles,
+  obj: ResolvedObject,
+): PolyWithHoles {
+  if (!obj.transform?.length) return shape;
+  const transform = (point: Point) => applyTransformPipeline(point, obj.transform!);
+  return normalizePolyWithHoles(
+    shape.outer.map(transform),
+    shape.holes?.map((hole) => hole.map(transform)) ?? [],
+  );
 }
 
 export function cleanPoints(
@@ -44,15 +223,92 @@ export function cleanPoints(
 
 export type RingWinding = "ccw" | "cw";
 
+export interface ClosedShapeNormalizationOptions {
+  /** Maximum geometric deviation in the caller's resolved coordinate unit. */
+  curveTolerance?: number;
+}
+
 /** Signed shoelace area; positive means counter-clockwise in package coordinates. */
 export function signedRingArea(points: { x: number; y: number }[]): number {
+  if (points.length < 3) return 0;
+  // Translate to a local origin to avoid cancellation for small rings at
+  // large scene coordinates.
+  const origin = points[0];
   let area = 0;
   for (let i = 0; i < points.length; i++) {
     const current = points[i];
     const next = points[(i + 1) % points.length];
-    area += current.x * next.y - next.x * current.y;
+    area += (current.x - origin.x) * (next.y - origin.y)
+      - (next.x - origin.x) * (current.y - origin.y);
   }
   return area / 2;
+}
+
+function ringHasUnexpectedSelfIntersection(
+  ring: { x: number; y: number }[],
+): boolean {
+  const epsilon = GEOMETRY_TOLERANCES.modifier;
+  const orient = (
+    a: { x: number; y: number },
+    b: { x: number; y: number },
+    c: { x: number; y: number },
+  ) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const onSegment = (
+    point: { x: number; y: number },
+    start: { x: number; y: number },
+    end: { x: number; y: number },
+  ) => {
+    const length = Math.hypot(end.x - start.x, end.y - start.y);
+    const crossTolerance = epsilon * length;
+    if (Math.abs(orient(start, end, point)) > crossTolerance) return false;
+    return point.x >= Math.min(start.x, end.x) - epsilon
+      && point.x <= Math.max(start.x, end.x) + epsilon
+      && point.y >= Math.min(start.y, end.y) - epsilon
+      && point.y <= Math.max(start.y, end.y) + epsilon;
+  };
+  const segmentsTouchOrCross = (
+    a: { x: number; y: number },
+    b: { x: number; y: number },
+    c: { x: number; y: number },
+    d: { x: number; y: number },
+  ) => {
+    const abScale = epsilon * Math.hypot(b.x - a.x, b.y - a.y);
+    const cdScale = epsilon * Math.hypot(d.x - c.x, d.y - c.y);
+    const abC = orient(a, b, c);
+    const abD = orient(a, b, d);
+    const cdA = orient(c, d, a);
+    const cdB = orient(c, d, b);
+    const properCross =
+      (abC > abScale && abD < -abScale || abC < -abScale && abD > abScale)
+      && (cdA > cdScale && cdB < -cdScale || cdA < -cdScale && cdB > cdScale);
+    return properCross
+      || onSegment(c, a, b)
+      || onSegment(d, a, b)
+      || onSegment(a, c, d)
+      || onSegment(b, c, d);
+  };
+
+  for (let first = 0; first < ring.length; first++) {
+    const a = ring[first];
+    const b = ring[(first + 1) % ring.length];
+    for (let second = first + 1; second < ring.length; second++) {
+      const c = ring[second];
+      const d = ring[(second + 1) % ring.length];
+      const adjacent = second === first + 1
+        || first === 0 && second === ring.length - 1;
+      if (!segmentsTouchOrCross(a, b, c, d)) continue;
+      if (!adjacent) return true;
+
+      // Consecutive edges may share their common vertex, but they may not
+      // double back and overlap along any additional length.
+      if (second === first + 1) {
+        if (onSegment(d, a, b) || onSegment(a, c, d)) return true;
+      } else if (onSegment(c, a, b) || onSegment(b, c, d)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function normalizeRing(
@@ -62,8 +318,14 @@ export function normalizeRing(
 ): Polygon2D {
   const cleaned = cleanPoints(points);
   const area = signedRingArea(cleaned);
-  if (cleaned.length < 3 || Math.abs(area) <= GEOMETRY_TOLERANCES.intersection) {
+  if (cleaned.length < 3 || !Number.isFinite(area) || area === 0) {
     throw new GeometryError(`${label} must contain a non-degenerate closed ring`, "INVALID_CLOSED_SHAPE");
+  }
+  if (ringHasUnexpectedSelfIntersection(cleaned)) {
+    throw new GeometryError(
+      `${label} self-intersects or touches itself away from adjacent shared vertices`,
+      "SELF_INTERSECTING_PATH",
+    );
   }
 
   const wantsClockwise = winding === "cw";
@@ -71,10 +333,13 @@ export function normalizeRing(
   const oriented = wantsClockwise === isClockwise ? cleaned : [...cleaned].reverse();
   let start = 0;
   for (let i = 1; i < oriented.length; i++) {
-    const candidate = oriented[i];
-    const current = oriented[start];
-    if (candidate.x < current.x || (candidate.x === current.x && candidate.y < current.y)) {
-      start = i;
+    for (let offset = 0; offset < oriented.length; offset++) {
+      const order = compareBooleanPoints(
+        oriented[(i + offset) % oriented.length],
+        oriented[(start + offset) % oriented.length],
+      );
+      if (order < 0) start = i;
+      if (order !== 0) break;
     }
   }
   return [...oriented.slice(start), ...oriented.slice(0, start)];
@@ -96,7 +361,7 @@ export function normalizePolyWithHoles(
 
   // Hole order has no semantic meaning. Canonicalize it so equivalent inputs
   // produce the same downstream boolean/serialization order.
-  normalizedHoles.sort(compareRings);
+  normalizedHoles.sort(compareBooleanRings);
   return {
     outer: normalizedOuter,
     holes: normalizedHoles.length > 0 ? normalizedHoles : undefined,
@@ -115,40 +380,36 @@ function pointInRing(point: { x: number; y: number }, ring: { x: number; y: numb
   return inside;
 }
 
-function pointOnRingBoundary(point: { x: number; y: number }, ring: { x: number; y: number }[]): boolean {
-  const tolerance = GEOMETRY_TOLERANCES.pathCleanup;
-  for (let i = 0; i < ring.length; i++) {
-    const start = ring[i];
-    const end = ring[(i + 1) % ring.length];
-    const cross = (point.y - start.y) * (end.x - start.x) - (point.x - start.x) * (end.y - start.y);
-    if (Math.abs(cross) > tolerance) continue;
-    const dot = (point.x - start.x) * (end.x - start.x) + (point.y - start.y) * (end.y - start.y);
-    const lengthSquared = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
-    if (dot >= -tolerance && dot <= lengthSquared + tolerance) return true;
-  }
-  return false;
+function orientation(a: Point, b: Point, c: Point): number {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-function ringsCross(left: { x: number; y: number }[], right: { x: number; y: number }[]): boolean {
-  const tolerance = GEOMETRY_TOLERANCES.pathCleanup;
-  const segmentsCross = (
-    a: { x: number; y: number },
-    b: { x: number; y: number },
-    c: { x: number; y: number },
-    d: { x: number; y: number },
-  ): boolean => {
-    const determinant = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x);
-    if (Math.abs(determinant) <= tolerance) return false;
-    const u = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / determinant;
-    const v = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / determinant;
-    return u > tolerance && u < 1 - tolerance && v > tolerance && v < 1 - tolerance;
-  };
+function segmentsWithinTolerance(a: Point, b: Point, c: Point, d: Point, tolerance: number): boolean {
+  const abLength = pointDistance(a, b);
+  const cdLength = pointDistance(c, d);
+  const abC = orientation(a, b, c);
+  const abD = orientation(a, b, d);
+  const cdA = orientation(c, d, a);
+  const cdB = orientation(c, d, b);
+  const abEpsilon = tolerance * Math.max(abLength, 1);
+  const cdEpsilon = tolerance * Math.max(cdLength, 1);
+  const properCross = ((abC > abEpsilon && abD < -abEpsilon) || (abC < -abEpsilon && abD > abEpsilon))
+    && ((cdA > cdEpsilon && cdB < -cdEpsilon) || (cdA < -cdEpsilon && cdB > cdEpsilon));
+  if (properCross) return true;
+  return Math.min(
+    pointToSegmentDistance(a, c, d),
+    pointToSegmentDistance(b, c, d),
+    pointToSegmentDistance(c, a, b),
+    pointToSegmentDistance(d, a, b),
+  ) <= booleanTopologyDistanceLimit(a, b, c, d, tolerance);
+}
 
+function ringsWithinTolerance(left: Point[], right: Point[], tolerance: number): boolean {
   for (let i = 0; i < left.length; i++) {
     const a = left[i];
     const b = left[(i + 1) % left.length];
     for (let j = 0; j < right.length; j++) {
-      if (segmentsCross(a, b, right[j], right[(j + 1) % right.length])) return true;
+      if (segmentsWithinTolerance(a, b, right[j], right[(j + 1) % right.length], tolerance)) return true;
     }
   }
   return false;
@@ -165,20 +426,21 @@ function validateHoleTopology(
   outer: { x: number; y: number }[],
   holes: { x: number; y: number }[][],
 ): void {
+  const tolerance = GEOMETRY_TOLERANCES.booleanTopology;
   for (let index = 0; index < holes.length; index++) {
     const hole = holes[index];
-    const verticesInside = hole.every((point) => pointInRing(point, outer) || pointOnRingBoundary(point, outer));
+    const verticesInside = hole.every((point) => pointInRing(point, outer));
     const centroidInside = pointInRing(ringCentroid(hole), outer);
-    if (!verticesInside || !centroidInside || ringsCross(outer, hole)) {
+    if (!verticesInside || !centroidInside || ringsWithinTolerance(outer, hole, tolerance)) {
       throw new GeometryError(
-        `hole ${index} is outside or crosses the outer boundary`,
+        `hole ${index} must be strictly inside and separated from the outer boundary by more than ${tolerance} scene units`,
         "HOLE_OUTSIDE_BOUNDARY",
       );
     }
 
     for (let otherIndex = index + 1; otherIndex < holes.length; otherIndex++) {
       const other = holes[otherIndex];
-      const overlaps = ringsCross(hole, other)
+      const overlaps = ringsWithinTolerance(hole, other, tolerance)
         || pointInRing(ringCentroid(hole), other)
         || pointInRing(ringCentroid(other), hole);
       if (overlaps) {
@@ -189,17 +451,6 @@ function validateHoleTopology(
       }
     }
   }
-}
-
-function comparePoints(a: { x: number; y: number }, b: { x: number; y: number }): number {
-  return a.x - b.x || a.y - b.y;
-}
-
-function compareRings(a: Polygon2D, b: Polygon2D): number {
-  const firstA = a[0];
-  const firstB = b[0];
-  if (!firstA || !firstB) return a.length - b.length;
-  return comparePoints(firstA, firstB) || a.length - b.length;
 }
 
 function assertFiniteNumber(value: number, label: string): void {
@@ -218,11 +469,18 @@ function getHoles(obj: any, label: string): any[] {
 
 export function normalizeClosedShape(
   obj: ResolvedObject,
-  allObjects?: Record<string, ResolvedObject>
+  allObjects?: Record<string, ResolvedObject>,
+  options: ClosedShapeNormalizationOptions = {},
 ): PolyWithHoles {
+  const curveTolerance = options.curveTolerance ?? BOOLEAN_MAX_CURVE_DEVIATION_MM;
+  if (!Number.isFinite(curveTolerance) || curveTolerance <= 0) {
+    throw new GeometryError("Boolean curve tolerance must be positive and finite", "INVALID_CLOSED_SHAPE");
+  }
   if (!obj || typeof obj !== "object" || typeof (obj as any).type !== "string") {
     throw new GeometryError("closed shape must be an object with a type", "INVALID_CLOSED_SHAPE");
   }
+  const transformScale = maximumTransformScale(obj.transform);
+  const localCurveTolerance = curveTolerance / Math.max(transformScale, Number.MIN_VALUE);
   if (obj.type === "rect") {
     assertFiniteNumber(obj.x, "rect.x");
     assertFiniteNumber(obj.y, "rect.y");
@@ -237,8 +495,8 @@ export function normalizeClosedShape(
       { x: obj.x + obj.width, y: obj.y + obj.height },
       { x: obj.x, y: obj.y + obj.height },
     ]);
-    const holes = getHoles(obj, "rect").map((h: any) => cleanPoints(samplePathLikeObject(h), "rect hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const holes = getHoles(obj, "rect").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "rect hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "circle") {
@@ -249,16 +507,19 @@ export function normalizeClosedShape(
       throw new GeometryError("circle radius must be positive", "INVALID_CLOSED_SHAPE");
     }
     const outer = [];
-    const segments = 64;
+    const segments = fullEllipseSteps(obj.radius, localCurveTolerance);
+    if (segments > MAX_BOOLEAN_CURVE_POINTS) {
+      throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
+    }
     for (let i = 0; i < segments; i++) {
-      const angle = (i * 2 * Math.PI) / segments;
+      const unit = ellipseUnitPoint(i, segments);
       outer.push({
-        x: obj.cx + obj.radius * Math.cos(angle),
-        y: obj.cy + obj.radius * Math.sin(angle),
+        x: obj.cx + obj.radius * unit.x,
+        y: obj.cy + obj.radius * unit.y,
       });
     }
-    const holes = getHoles(obj, "circle").map((h: any) => cleanPoints(samplePathLikeObject(h), "circle hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const holes = getHoles(obj, "circle").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "circle hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
 
   if (obj.type === "ellipse") {
@@ -274,36 +535,39 @@ export function normalizeClosedShape(
     const cos = Math.cos(rotation);
     const sin = Math.sin(rotation);
     const outer = [];
-    const segments = 64;
+    const segments = fullEllipseSteps(Math.max(obj.rx, obj.ry), localCurveTolerance);
+    if (segments > MAX_BOOLEAN_CURVE_POINTS) {
+      throw new GeometryError("curve approximation exceeds the Boolean point limit", "INVALID_CLOSED_SHAPE");
+    }
     for (let i = 0; i < segments; i++) {
-      const angle = (i * 2 * Math.PI) / segments;
-      const localX = obj.rx * Math.cos(angle);
-      const localY = obj.ry * Math.sin(angle);
+      const unit = ellipseUnitPoint(i, segments);
+      const localX = obj.rx * unit.x;
+      const localY = obj.ry * unit.y;
       outer.push({
         x: obj.cx + localX * cos - localY * sin,
         y: obj.cy + localX * sin + localY * cos,
       });
     }
-    const holes = getHoles(obj, "ellipse").map((h: any) => cleanPoints(samplePathLikeObject(h), "ellipse hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const holes = getHoles(obj, "ellipse").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "ellipse hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "polygon") {
-    const outer = cleanPoints(samplePathLikeObject(obj), "polygon outer ring");
-    const holes = getHoles(obj, "polygon").map((h: any) => cleanPoints(samplePathLikeObject(h), "polygon hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "polygon outer ring");
+    const holes = getHoles(obj, "polygon").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "polygon hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "path") {
-    const outer = cleanPoints(samplePathLikeObject(obj), "path outer ring");
-    const holes = getHoles(obj, "path").map((h: any) => cleanPoints(samplePathLikeObject(h), "path hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "path outer ring");
+    const holes = getHoles(obj, "path").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "path hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
   
   if (obj.type === "boolean") {
-    const outer = cleanPoints(samplePathLikeObject(obj), "boolean outer ring");
-    const holes = getHoles(obj, "boolean").map((h: any) => cleanPoints(samplePathLikeObject(h), "boolean hole"));
-    return normalizePolyWithHoles(outer, holes);
+    const outer = cleanPoints(sampleBooleanPathLikeObject(obj, localCurveTolerance), "boolean outer ring");
+    const holes = getHoles(obj, "boolean").map((h: any) => cleanPoints(sampleBooleanPathLikeObject(h, localCurveTolerance), "boolean hole"));
+    return applyResolvedTransform(normalizePolyWithHoles(outer, holes), obj);
   }
 
   if (obj.type === "clone") {
@@ -314,7 +578,10 @@ export function normalizeClosedShape(
         "MISSING_CLONE_TARGET"
       );
     }
-    const targetNormalized = normalizeClosedShape(target, allObjects);
+    const cloneScale = maximumTransformScale(obj.transform);
+    const targetNormalized = normalizeClosedShape(target, allObjects, {
+      curveTolerance: curveTolerance / cloneScale,
+    });
     const transform = obj.transform;
     if (transform && transform.length > 0) {
       const applyT = (pt: { x: number, y: number }) => applyTransformPipeline(pt, transform);

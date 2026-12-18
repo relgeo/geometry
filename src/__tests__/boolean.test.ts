@@ -64,6 +64,27 @@ describe("normalizeClosedShape()", () => {
     ]))).toThrow("INVALID_CLOSED_SHAPE");
   });
 
+  it("rejects self-intersecting contours for every normalized closed-shape ring", () => {
+    expect(() => normalizeClosedShape(polygon("bowtie", [
+      { x: 0, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+      { x: 8, y: 0 },
+    ]))).toThrow("SELF_INTERSECTING_PATH");
+
+    expect(() => normalizeClosedShape(polygon("hole-bowtie", [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+    ], [{ points: [
+      { x: 2, y: 2 },
+      { x: 8, y: 8 },
+      { x: 2, y: 8 },
+      { x: 7, y: 2 },
+    ] }]))).toThrow("SELF_INTERSECTING_PATH");
+  });
+
   it("rejects non-finite and non-positive closed-shape dimensions", () => {
     expect(() => normalizeClosedShape(null as any)).toThrow("INVALID_CLOSED_SHAPE");
     expect(() => normalizeClosedShape(polygon("nan", [
@@ -119,12 +140,87 @@ describe("normalizeClosedShape()", () => {
           { type: "line", x1: 18, y1: 22, x2: 18, y2: 18 },
         ],
       }],
-    } as any);
+    } as any, undefined, { curveTolerance: 0.01 });
 
-    expect(result.outer).toHaveLength(64);
+    expect(result.outer.length).toBeGreaterThan(64);
     expect(result.holes).toHaveLength(1);
     expect(signedRingArea(result.outer)).toBeGreaterThan(0);
     expect(signedRingArea(result.holes![0])).toBeLessThan(0);
+  });
+
+  it("uses the explicit adaptive deviation bound for circle and Bezier contours", () => {
+    const radius = 100;
+    const circle = normalizeClosedShape({
+      id: "large-circle", type: "circle", cx: 0, cy: 0, radius,
+    } as any, undefined, { curveTolerance: 0.01 });
+    const circleSagitta = radius * (1 - Math.cos(Math.PI / circle.outer.length));
+    expect(circleSagitta).toBeLessThanOrEqual(0.01);
+
+    const transformed = normalizeClosedShape({
+      id: "scaled-circle",
+      type: "circle",
+      cx: 0,
+      cy: 0,
+      radius: 10,
+      transform: [{ type: "scale", factor: [4, 4], origin: { x: 0, y: 0 } }],
+    } as any, undefined, { curveTolerance: 0.01 });
+    const transformedSagitta = 40 * (1 - Math.cos(Math.PI / transformed.outer.length));
+    expect(transformedSagitta).toBeLessThanOrEqual(0.01);
+
+    const curved = normalizeClosedShape({
+      id: "curved-path",
+      type: "path",
+      segments: [
+        { type: "cubic", x1: 0, y1: 0, cp1x: 0, cp1y: 100, cp2x: 100, cp2y: 100, x2: 100, y2: 0 },
+        { type: "line", x1: 100, y1: 0, x2: 100, y2: -100 },
+        { type: "line", x1: 100, y1: -100, x2: 0, y2: -100 },
+        { type: "line", x1: 0, y1: -100, x2: 0, y2: 0 },
+      ],
+    } as any, undefined, { curveTolerance: 0.01 });
+    expect(curved.outer.length).toBeGreaterThan(64);
+    const distanceToSegment = (
+      point: { x: number; y: number },
+      start: { x: number; y: number },
+      end: { x: number; y: number },
+    ) => {
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / (dx * dx + dy * dy)));
+      return Math.hypot(point.x - start.x - t * dx, point.y - start.y - t * dy);
+    };
+    let maximumCurveDeviation = 0;
+    for (let step = 0; step <= 2000; step++) {
+      const t = step / 2000;
+      const oneMinusT = 1 - t;
+      const point = {
+        x: 3 * oneMinusT * t * t * 100 + t * t * t * 100,
+        y: 3 * oneMinusT * oneMinusT * t * 100 + 3 * oneMinusT * t * t * 100,
+      };
+      const closest = Math.min(...curved.outer.map((start, index) =>
+        distanceToSegment(point, start, curved.outer[(index + 1) % curved.outer.length])));
+      maximumCurveDeviation = Math.max(maximumCurveDeviation, closest);
+    }
+    expect(maximumCurveDeviation).toBeLessThanOrEqual(0.010001);
+  });
+
+  it("rejects hole boundary contact through the topology tolerance and accepts separation beyond it", () => {
+    const outer = [
+      { x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 20 }, { x: 0, y: 20 },
+    ];
+    const hole = (left: number) => [{ segments: [
+      { type: "line", x1: left, y1: 5, x2: 5, y2: 5 },
+      { type: "line", x1: 5, y1: 5, x2: 5, y2: 10 },
+      { type: "line", x1: 5, y1: 10, x2: left, y2: 10 },
+      { type: "line", x1: left, y1: 10, x2: left, y2: 5 },
+    ] }];
+    expect(() => normalizeClosedShape(polygon("touching-hole", outer, hole(0))))
+      .toThrow("HOLE_OUTSIDE_BOUNDARY");
+    expect(() => normalizeClosedShape(polygon("near-tangent-hole", outer, hole(0.5e-7))))
+      .toThrow("HOLE_OUTSIDE_BOUNDARY");
+    expect(() => normalizeClosedShape(polygon("at-tolerance-hole", outer, hole(1e-7))))
+      .toThrow("HOLE_OUTSIDE_BOUNDARY");
+    expect(() => normalizeClosedShape(polygon("separated-hole", outer, hole(2e-7))))
+      .not.toThrow();
   });
 
   it("canonicalizes hole order as well as ring winding", () => {
@@ -193,6 +289,15 @@ describe("normalizeClosedShape()", () => {
     expect(() => normalizeClosedShape(polygon("overlap", [
       { x: 0, y: 0 }, { x: 30, y: 0 }, { x: 30, y: 30 }, { x: 0, y: 30 },
     ], [ring(4, 4, 16, 16), ring(12, 12, 24, 24)]))).toThrow("HOLE_OVERLAP");
+    const outer = [{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 20 }, { x: 0, y: 20 }];
+    for (const gap of [0, 0.5e-7, 1e-7]) {
+      expect(() => normalizeClosedShape(polygon("near", outer, [
+        ring(2, 2, 6, 6), ring(6 + gap, 2, 10 + gap, 6),
+      ]))).toThrow("HOLE_OVERLAP");
+    }
+    expect(() => normalizeClosedShape(polygon("separated", outer, [
+      ring(2, 2, 6, 6), ring(6 + 2e-7, 2, 10 + 2e-7, 6),
+    ]))).not.toThrow();
   });
 
   it("reports missing clone targets with a stable package error", () => {
@@ -212,6 +317,39 @@ describe("normalizeClosedShape()", () => {
 
 describe("ClipperBooleanEngine() input/output contract", () => {
   const engine = new ClipperBooleanEngine();
+
+  it.each([
+    [-2e-7, [1, 1, 1, 2]],
+    [-1e-7, [1, 0, 1, 1]],
+    [-5e-8, [1, 0, 1, 1]],
+    [0, [1, 0, 1, 1]],
+    [5e-8, [1, 0, 1, 1]],
+    [1e-7, [1, 0, 1, 1]],
+    [2e-7, [2, 0, 1, 2]],
+  ])("classifies edge contact at gap %s", (gap, counts) => {
+    const rect = (x: number) => ({
+      outer: [{ x, y: 0 }, { x: x + 10, y: 0 }, { x: x + 10, y: 10 }, { x, y: 10 }],
+    });
+    const a = rect(0), b = rect(10 + (gap as number));
+    for (const [first, second] of [[a, b], [b, a]]) {
+      expect([
+        engine.union([first, second]).length,
+        engine.intersect([first, second]).length,
+        engine.subtract(first, [second]).length,
+        engine.xor([first, second]).length,
+      ]).toEqual(counts);
+    }
+  });
+
+  it("preserves a small intersection above the topology tolerance when chained", () => {
+    const a = { outer: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }] };
+    const b = { outer: [{ x: 10 - 2e-7, y: 5 }, { x: 15, y: 2 }, { x: 15, y: 8 }] };
+    const intersection = engine.intersect([a, b]);
+    expect(intersection).toHaveLength(1);
+    const chained = engine.union([intersection[0], intersection[0]]);
+    expect(chained).toHaveLength(1);
+    expect(Math.abs(signedRingArea(chained[0].outer))).toBeGreaterThan(1e-14);
+  });
   const left = {
     outer: [
       { x: 0, y: 0 }, { x: 0, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 0 },
@@ -240,6 +378,34 @@ describe("ClipperBooleanEngine() input/output contract", () => {
     expect(xor).toHaveLength(2);
     expect(xor.map((island) => island.outer[0].x)).toEqual([0, 10]);
     expect(xor.every((island) => signedRingArea(island.outer) > 0)).toBe(true);
+  });
+
+  it("recovers the filled island between point-touching XOR holes", () => {
+    const rectangle = (x: number, y: number, width: number, height: number) => ({
+      outer: [{ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }],
+    });
+    const base = rectangle(0, 0, 20, 20);
+    const a = rectangle(2, 2, 10, 10);
+    const b = rectangle(8, 8, 10, 10);
+    for (const operands of [[base, a, b], [a, b, base], [b, base, a]]) {
+      const result = engine.xor(operands);
+      expect(result.map((island) => Math.abs(signedRingArea(island.outer)))).toEqual([400, 16]);
+      expect(result[0].holes?.map((hole) => Math.abs(signedRingArea(hole)))).toEqual([184]);
+      expect(result[1].holes).toBeUndefined();
+    }
+  });
+
+  it("orders separated islands the same when commutative inputs are permuted", () => {
+    const far = {
+      outer: [
+        { x: 30, y: 0 }, { x: 30, y: 10 }, { x: 40, y: 10 }, { x: 40, y: 0 },
+      ],
+    };
+    const forward = engine.union([left, far]);
+    const reversed = engine.union([far, left]);
+
+    expect(forward).toEqual(reversed);
+    expect(forward.map((island) => island.outer[0].x)).toEqual([0, 30]);
   });
 
   it("preserves canonical holes through an intersect result", () => {

@@ -9,3 +9,5 @@ export * from "./split";
 export * from "./boolean/BooleanEngine";
 export * from "./boolean/ClipperBooleanEngine";
 export * from "./boolean/normalizeClosedShape";
+
+export * from "./planar-offset-sweep";

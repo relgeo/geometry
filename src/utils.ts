@@ -102,6 +102,7 @@ import type { BoundingBox } from "./types";
 
 export interface BboxOptions {
     ignoreRoles?: string[];
+    includeInvisible?: boolean;
 }
 
 export function calculateBoundingBox(objects: Record<string, any>, parentMapOrInitialTransform?: Map<string, string> | any[], options?: BboxOptions) {
@@ -207,7 +208,7 @@ export function calculateBoundingBox(objects: Record<string, any>, parentMapOrIn
         if (!obj) return;
 
         const meta = isCloneDescendant ? { ...obj.meta, ...parentMeta } : { ...parentMeta, ...obj.meta };
-        if (meta.visible === false) return;
+        if (meta.visible === false && !options?.includeInvisible) return;
         
         if (meta.role && options?.ignoreRoles?.includes(meta.role)) {
             return; // Skip calculating bbox for this object and its children if ignored

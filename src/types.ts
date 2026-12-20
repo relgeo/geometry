@@ -60,6 +60,7 @@ export interface BaseResolvedObject {
   type: string;
   meta?: Meta;
   anchors?: Record<string, { x: number; y: number }>;
+  effectAnchors?: Record<string, unknown>;
   transform?: ResolvedTransform;
 }
 
